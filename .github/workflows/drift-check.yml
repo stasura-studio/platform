@@ -1,0 +1,72 @@
+name: Drift check
+
+# Weekly: compare the caller workflows of every app repo (topic "platform-app") with
+# templates/callers/ here. Opens or updates ONE issue "Workflow drift report" when they differ,
+# and closes it when everything matches again.
+# Needs the secret PLATFORM_READ_TOKEN (read access to contents of the organization's repos).
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    env:
+      ORG: ${{ github.repository_owner }}
+      R: ${{ github.repository }}
+      READ_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare and report
+        run: |
+          if [ -z "$READ_TOKEN" ]; then
+            echo "::error::The secret PLATFORM_READ_TOKEN is not set."
+            exit 1
+          fi
+          repos=$(GH_TOKEN="$READ_TOKEN" gh api --paginate "orgs/$ORG/repos?per_page=100&type=all" \
+                  --jq '.[] | select(.archived | not) | select(.topics | index("platform-app")) | .name')
+          : > report.md
+          checked=0
+          for repo in $repos; do
+            checked=$((checked+1))
+            for f in templates/callers/*.yml; do
+              name=$(basename "$f")
+              if ! GH_TOKEN="$READ_TOKEN" gh api -H "Accept: application/vnd.github.raw" \
+                   "repos/$ORG/$repo/contents/.github/workflows/$name" > remote.yml 2>/dev/null; then
+                echo "- \`$repo\`: \`$name\` is missing" >> report.md
+              elif ! cmp -s "$f" remote.yml; then
+                echo "- \`$repo\`: \`$name\` differs from the platform template" >> report.md
+              fi
+            done
+          done
+          echo "Checked $checked repos."
+
+          title="Workflow drift report"
+          number=$(gh api "repos/$R/issues?state=open&per_page=100" \
+                   --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+
+          if [ -s report.md ]; then
+            {
+              echo "These app repos no longer match \`templates/callers/\` in this repo (checked $checked repos on $(date -u +%F)):"
+              echo
+              cat report.md
+              echo
+              echo "Fix: copy the template file into the app repo through a PR, or update the template here if the change is wanted."
+            } > body.md
+            if [ -n "$number" ]; then
+              gh api -X PATCH "repos/$R/issues/$number" -F body=@body.md --silent
+            else
+              gh api -X POST "repos/$R/issues" -f title="$title" -F body=@body.md --silent
+            fi
+            echo "::warning::Drift found; see the issue."
+          elif [ -n "$number" ]; then
+            gh api -X POST "repos/$R/issues/$number/comments" -f body="No drift found on $(date -u +%F). Closing." --silent
+            gh api -X PATCH "repos/$R/issues/$number" -f state=closed --silent
+          fi

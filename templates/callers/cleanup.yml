@@ -1,0 +1,19 @@
+name: Weekly cleanup
+
+# Copy of templates/callers/cleanup.yml from stasura-studio/platform. Do not edit by hand:
+# the weekly drift check reports any difference.
+on:
+  schedule:
+    - cron: "17 2 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+  pull-requests: read
+
+jobs:
+  cleanup:
+    uses: stasura-studio/platform/.github/workflows/cleanup.yml@main
+    with:
+      server_runner: ${{ vars.DEPLOY_RUNNER }}

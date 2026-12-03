@@ -1,0 +1,97 @@
+name: Weekly cleanup (reusable)
+
+# Called from an app repo (see templates/callers/cleanup.yml), which owns the schedule.
+#  1. Screenshots: deletes those of PRs closed more than keep_days ago and rebuilds the 'screenshots' branch.
+#  2. Images on GitHub (ghcr.io): deletes PR images of old closed PRs, unlabeled leftovers, and staging images except the newest 5.
+#  3. Your server: removes Docker images that no container uses and that are older than a week.
+on:
+  workflow_call:
+    inputs:
+      keep_days:
+        type: number
+        default: 7
+      server_runner:
+        description: Runner labels for the server job as a JSON array; empty skips the server job
+        type: string
+        default: ""
+
+env:
+  KEEP_DAYS: ${{ inputs.keep_days }}
+
+jobs:
+  github:
+    name: Screenshots & images on GitHub
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      R: ${{ github.repository }}
+    steps:
+      - name: Which PRs to keep
+        id: keep
+        run: |
+          cut=$(date -u -d "-$KEEP_DAYS days" +%Y-%m-%dT%H:%M:%SZ)
+          open=$(gh api "repos/$R/pulls?state=open&per_page=100" --jq '.[].number' | tr '\n' ' ')
+          recent=$(gh api "repos/$R/pulls?state=closed&per_page=100&sort=updated&direction=desc" \
+                   | jq -r --arg cut "$cut" '.[] | select(.closed_at > $cut) | .number' | tr '\n' ' ')
+          echo "keep= $open $recent " >> "$GITHUB_OUTPUT"
+          echo "Keeping PRs: open [$open], recently closed [$recent]"
+
+      - name: Clean screenshots
+        env:
+          KEEP: ${{ steps.keep.outputs.keep }}
+        run: |
+          if ! git clone -q --depth 1 --branch screenshots "https://x-access-token:${GH_TOKEN}@github.com/$R.git" store; then
+            echo "No screenshots yet." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          cd store
+          before=$(du -sh --exclude=.git . | cut -f1); removed=""
+          for d in pr-*; do
+            [ -d "$d" ] || continue
+            case "$KEEP" in *" ${d#pr-} "*) ;; *) rm -rf "$d"; removed="$removed $d";; esac
+          done
+          after=$(du -sh --exclude=.git . | cut -f1)
+          # Start the branch over with a single commit, so deleted images leave no copy in history
+          rm -rf .git && git init -q && git checkout -q -b screenshots
+          git add -A
+          git -c user.name="cleanup-bot" -c user.email="cleanup-bot@users.noreply.github.com" commit -q --allow-empty -m "Screenshots kept after cleanup $(date -u +%F)"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/$R.git" screenshots
+          echo "### 🧹 Screenshots: ${removed:- nothing to remove} (size $before → $after)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean images on GitHub
+        continue-on-error: true
+        env:
+          KEEP: ${{ steps.keep.outputs.keep }}
+        run: |
+          org="${R%%/*}"; pkg="${R#*/}"; pkg="${pkg,,}"
+          gh api --paginate "orgs/$org/packages/container/$pkg/versions?per_page=100" > versions.json
+          jq -s 'add' versions.json > all.json
+          # newest 5 staging images survive
+          keep_staging=$(jq -r '[.[] | select(any(.metadata.container.tags[]; startswith("staging-")))] | sort_by(.created_at) | reverse | .[0:5][] | .id' all.json)
+          n=0
+          for row in $(jq -r '.[] | "\(.id)|\(.metadata.container.tags | join(","))"' all.json); do
+            id="${row%%|*}"; tags="${row#*|}"; del=""
+            if [ -z "$tags" ]; then del=untagged
+            elif [[ "$tags" == pr-* ]]; then pr="${tags#pr-}"; pr="${pr%%-*}"; case "$KEEP" in *" $pr "*) ;; *) del="closed PR $pr";; esac
+            elif [[ "$tags" == staging-* ]] && ! grep -qx "$id" <<< "$keep_staging"; then del="old staging"
+            fi
+            if [ -n "$del" ]; then gh api -X DELETE "orgs/$org/packages/container/$pkg/versions/$id" --silent && n=$((n+1)) && echo "deleted $tags ($del)"; fi
+          done
+          echo "### 🧹 Images on GitHub: removed $n old versions" >> "$GITHUB_STEP_SUMMARY"
+
+  server:
+    name: Old images on your server
+    if: inputs.server_runner != ''
+    runs-on: ${{ fromJSON(inputs.server_runner) }}
+    steps:
+      - name: Remove unused images older than a week
+        run: |
+          # 'prune -a' only deletes images not used by any container, so running apps are safe
+          before=$(docker system df --format '{{.Type}} {{.Size}}' | head -1)
+          docker image prune -af --filter "until=168h" >/dev/null
+          docker builder prune -af --filter "until=168h" >/dev/null 2>&1 || true
+          after=$(docker system df --format '{{.Type}} {{.Size}}' | head -1)
+          echo "### 🧹 Server: $before → $after" >> "$GITHUB_STEP_SUMMARY"

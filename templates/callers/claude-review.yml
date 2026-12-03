@@ -1,0 +1,18 @@
+name: Claude (code reviewer)
+
+# Copy of templates/callers/claude-review.yml from stasura-studio/platform. Do not edit by hand:
+# the weekly drift check reports any difference.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  review:
+    uses: stasura-studio/platform/.github/workflows/claude-review.yml@main
+    secrets: inherit

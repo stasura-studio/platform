@@ -1,0 +1,88 @@
+name: New app
+
+# Start from the Actions tab (or by REST workflow_dispatch from chat) with the app name.
+# Creates a private repo from the template starter-app, adds labels and the topic "platform-app",
+# and sets the repository variables BASE_DOMAIN and DEPLOY_RUNNER.
+# Needs the secret PLATFORM_ADMIN_TOKEN (create repos, set variables) and the variables
+# BASE_DOMAIN and DEPLOY_RUNNER in this repo.
+# Optional: copy_secrets also copies CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_GH_TOKEN from this repo
+# into the new repo. Use it only if organization-level secrets do not reach private repos.
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: App name (lowercase letters, digits and hyphens, 3 to 40 characters)
+        type: string
+        required: true
+      copy_secrets:
+        description: Copy the Claude secrets into the new repo
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PLATFORM_ADMIN_TOKEN }}
+      ORG: ${{ github.repository_owner }}
+      NAME: ${{ inputs.name }}
+      BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+      DEPLOY_RUNNER: ${{ vars.DEPLOY_RUNNER }}
+    steps:
+      - name: Check input and settings
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::The secret PLATFORM_ADMIN_TOKEN is not set."; exit 1; fi
+          if [ -z "$BASE_DOMAIN" ] || [ -z "$DEPLOY_RUNNER" ]; then
+            echo "::error::The variables BASE_DOMAIN and DEPLOY_RUNNER must be set in this repo."; exit 1
+          fi
+          if ! [[ "$NAME" =~ ^[a-z][a-z0-9-]{1,38}[a-z0-9]$ ]]; then
+            echo "::error::Bad app name. Use lowercase letters, digits and hyphens (3 to 40 characters)."; exit 1
+          fi
+          if gh api "repos/$ORG/$NAME" --silent 2>/dev/null; then
+            echo "::error::The repo $ORG/$NAME already exists."; exit 1
+          fi
+
+      - name: Create the repo from the template
+        run: |
+          gh api -X POST "repos/$ORG/starter-app/generate" \
+            -f owner="$ORG" -f name="$NAME" -F private=true \
+            -f description="App created from starter-app" --silent
+          for i in $(seq 1 30); do
+            if gh api "repos/$ORG/$NAME/git/ref/heads/main" --silent 2>/dev/null; then exit 0; fi
+            sleep 2
+          done
+          echo "::error::The new repo has no main branch after 60 seconds."; exit 1
+
+      - name: Topic and labels
+        run: |
+          gh api -X PUT "repos/$ORG/$NAME/topics" -f 'names[]=platform-app' --silent
+          # The template does not copy labels
+          for pair in "design:a2eeef" "follow-up:fbca04"; do
+            gh api -X POST "repos/$ORG/$NAME/labels" -f name="${pair%%:*}" -f color="${pair#*:}" --silent || true
+          done
+
+      - name: Repository variables
+        run: |
+          gh api -X POST "repos/$ORG/$NAME/actions/variables" -f name=BASE_DOMAIN -f value="$BASE_DOMAIN" --silent
+          gh api -X POST "repos/$ORG/$NAME/actions/variables" -f name=DEPLOY_RUNNER -f value="$DEPLOY_RUNNER" --silent
+
+      - name: Copy the Claude secrets (optional)
+        if: inputs.copy_secrets
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_GH_TOKEN: ${{ secrets.CLAUDE_GH_TOKEN }}
+        run: |
+          gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo "$ORG/$NAME" --body "$CLAUDE_CODE_OAUTH_TOKEN"
+          gh secret set CLAUDE_GH_TOKEN --repo "$ORG/$NAME" --body "$CLAUDE_GH_TOKEN"
+
+      - name: Summary
+        run: |
+          {
+            echo "### New app: https://github.com/$ORG/$NAME"
+            echo "- Private repo from starter-app, topic platform-app, labels design and follow-up"
+            echo "- Variables set: BASE_DOMAIN, DEPLOY_RUNNER"
+            echo "- Secrets copied: ${{ inputs.copy_secrets }}"
+          } >> "$GITHUB_STEP_SUMMARY"
