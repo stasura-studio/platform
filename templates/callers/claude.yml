@@ -1,0 +1,25 @@
+name: Claude (AI developer)
+
+# Copy of templates/callers/claude.yml from stasura-studio/platform. Do not edit by hand:
+# the weekly drift check reports any difference.
+on:
+  issues:
+    types: [opened, assigned, labeled]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write
+  actions: read
+
+jobs:
+  claude:
+    uses: stasura-studio/platform/.github/workflows/claude.yml@main
+    secrets: inherit

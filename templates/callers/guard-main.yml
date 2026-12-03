@@ -1,0 +1,15 @@
+name: Guard main
+
+# Copy of templates/callers/guard-main.yml from stasura-studio/platform. Do not edit by hand:
+# the weekly drift check reports any difference.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  guard:
+    uses: stasura-studio/platform/.github/workflows/guard-main.yml@main

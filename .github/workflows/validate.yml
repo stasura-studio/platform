@@ -1,0 +1,41 @@
+name: Validate this repo
+
+# Runs on GitHub-hosted machines only. Checks that the public repo stays clean and the workflows are valid.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No secrets, addresses or home-server runners in this public repo
+        run: |
+          # Patterns are written in pieces so this file does not match itself.
+          leak='100\.8''8\.|192\.168\.|ssl''ip|gh''p_|sk-''ant'
+          if grep -rnE "$leak" . --exclude-dir=.git; then
+            echo "::error::Found a token, address or domain that must not be in a public repo."
+            exit 1
+          fi
+          if grep -rniE 'self-host''ed' . --exclude-dir=.git; then
+            echo "::error::Public repos must not use home-server runners. Pass the runner as an input."
+            exit 1
+          fi
+
+      - name: English only (no Cyrillic)
+        run: |
+          if LC_ALL=C.UTF-8 grep -rnP '[\x{0400}-\x{04FF}]' . --exclude-dir=.git; then
+            echo "::error::Everything on GitHub must be English."
+            exit 1
+          fi
+
+      - name: Check workflow syntax (actionlint)
+        run: |
+          # Shell checks are off: the scripts are copied from the apps unchanged.
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color -shellcheck=

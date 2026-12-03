@@ -1,0 +1,23 @@
+name: CI/CD
+
+# Copy of templates/callers/ci-cd.yml from stasura-studio/platform. Do not edit by hand:
+# the weekly drift check reports any difference.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+  packages: write
+  pull-requests: write
+
+jobs:
+  ci-cd:
+    uses: stasura-studio/platform/.github/workflows/ci-cd.yml@main
+    with:
+      base_domain: ${{ vars.BASE_DOMAIN }}
+      deploy_runner: ${{ vars.DEPLOY_RUNNER }}

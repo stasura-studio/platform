@@ -1,0 +1,284 @@
+name: CI/CD (reusable)
+
+# Called from an app repo (see templates/callers/ci-cd.yml).
+# PR opened/updated  -> test, build, deploy preview (pr-<N>.<app>.<base domain>) + before/after screenshots
+# PR closed/merged   -> remove that preview
+# push to main       -> deploy staging (staging.<app>.<base domain>)
+# release published  -> deploy production (<app>.<base domain>)
+on:
+  workflow_call:
+    inputs:
+      base_domain:
+        description: Base domain for previews (the caller passes its repository variable BASE_DOMAIN)
+        type: string
+        required: true
+      deploy_runner:
+        description: Runner labels for deploy jobs as a JSON array (the caller passes its repository variable DEPLOY_RUNNER)
+        type: string
+        required: true
+      app_name:
+        description: App name; empty means the repository name
+        type: string
+        default: ""
+      lint_command:
+        description: Shell command that lints the code; empty skips the step
+        type: string
+        default: npx --yes htmlhint "site/**/*.html"
+
+env:
+  BASE_DOMAIN: ${{ inputs.base_domain }}
+  APP_NAME: ${{ inputs.app_name || github.event.repository.name }}
+
+jobs:
+  build:
+    name: Lint, build & test
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      slot: ${{ steps.meta.outputs.slot }}
+      host: ${{ steps.meta.outputs.host }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check settings
+        run: |
+          if [ -z "$BASE_DOMAIN" ]; then
+            echo "::error::The repository variable BASE_DOMAIN is not set."
+            exit 1
+          fi
+
+      - name: Work out names
+        id: meta
+        run: |
+          app="${APP_NAME,,}"
+          short="${GITHUB_SHA::7}"
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) slot="pr-${{ github.event.number }}"; host="$slot.$app.$BASE_DOMAIN" ;;
+            push)         slot="staging";                      host="staging.$app.$BASE_DOMAIN" ;;
+            release)      slot="production";                   host="$app.$BASE_DOMAIN" ;;
+          esac
+          version="${{ github.event.release.tag_name }}"
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:$slot-$short"
+            echo "slot=$slot"
+            echo "host=$host"
+            echo "version=${version:-$slot-$short}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Lint
+        if: inputs.lint_command != ''
+        env:
+          LINT_COMMAND: ${{ inputs.lint_command }}
+        run: bash -c "$LINT_COMMAND"
+
+      - name: Build image
+        run: |
+          docker build \
+            --build-arg APP_VERSION="${{ steps.meta.outputs.version }}" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            -t "${{ steps.meta.outputs.image }}" .
+
+      - name: Smoke test
+        run: |
+          docker run -d --name smoke -p 8080:8080 "${{ steps.meta.outputs.image }}"
+          for i in $(seq 1 20); do
+            curl -fsS http://localhost:8080/health && curl -fsS http://localhost:8080/ >/dev/null && exit 0
+            sleep 1
+          done
+          docker logs smoke; exit 1
+
+      - name: Push image to GitHub Container Registry
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${{ steps.meta.outputs.image }}"
+
+  deploy:
+    name: Deploy to devbox
+    needs: build
+    runs-on: ${{ fromJSON(inputs.deploy_runner) }}
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ needs.build.outputs.slot }}
+      cancel-in-progress: false
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      HOST: ${{ needs.build.outputs.host }}
+      SLOT: ${{ needs.build.outputs.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy
+
+      - name: Start containers
+        run: |
+          app="${APP_NAME,,}"
+          export ROUTER="$app-$SLOT"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker compose -f deploy/compose.yml -p "$ROUTER" pull
+          docker compose -f deploy/compose.yml -p "$ROUTER" up -d --remove-orphans
+          docker logout ghcr.io
+          for i in $(seq 1 30); do
+            if curl -fsS -H "Host: $HOST" http://127.0.0.1/health >/dev/null; then
+              echo "### 🚀 Deployed **$SLOT** → http://$HOST" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -p "$ROUTER" logs --tail 50; exit 1
+
+      - name: Post preview link on the PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- preview-url -->';
+            const body = `${marker}\n🔍 **Preview:** http://${process.env.HOST}\n\n` +
+              `Commit \`${context.payload.pull_request.head.sha.slice(0, 7)}\` · updates on every push · removed when the PR is closed. ` +
+              `(Tailscale must be on to open it.)`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
+            const old = comments.find(c => c.body && c.body.includes(marker));
+            if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+
+  screenshots:
+    name: Before/after screenshots
+    needs: build
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+      pull-requests: write
+    steps:
+      - name: Get the code as it was before this PR (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+
+      - name: Start "before" and "after" versions
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker run -d --name after -p 8082:8080 "${{ needs.build.outputs.image }}"
+          if docker build -q -t before ./before; then
+            docker run -d --name before -p 8081:8080 before
+          else
+            echo "No 'before' version could be built (first PR?)"
+          fi
+          for p in 8081 8082; do
+            for i in $(seq 1 20); do curl -fs "localhost:$p/health" >/dev/null && break; sleep 1; done
+          done
+
+      - name: Which pages to photograph
+        id: pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Always the home page, plus every page this PR adds or changes (max 4 in total)
+          files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files?per_page=100" \
+                  --jq '.[] | select(.status != "removed") | .filename' | grep -E '^site/.*\.html$' || true)
+          pages="/"
+          for f in $files; do p="${f#site/}"; p="/${p%.html}"; [ "$p" = "/index" ] || pages="$pages $p"; done
+          pages=$(printf '%s\n' $pages | awk '!seen[$0]++' | head -4 | tr '\n' ' ')
+          echo "pages=$pages" >> "$GITHUB_OUTPUT"
+          echo "Pages: $pages"
+
+      - name: Take screenshots (desktop + mobile, light + dark)
+        env:
+          PAGES: ${{ steps.pages.outputs.pages }}
+        run: |
+          npx -y playwright@1 install --with-deps chromium >/dev/null
+          mkdir -p shots
+          shot() { npx -y playwright@1 screenshot -b chromium "$@" --wait-for-timeout 1500 --full-page; }
+          for p in $PAGES; do
+            s=$([ "$p" = "/" ] && echo home || echo "${p#/}" | tr '/' '-')
+            # "before" only if the page already existed on main
+            f="before/site${p}.html"; [ "$p" = "/" ] && f="before/site/index.html"
+            if [ -f "$f" ] && curl -fs localhost:8081/health >/dev/null; then
+              shot --viewport-size "1280,800" "http://localhost:8081$p" "shots/$s-before-desktop.png"
+              shot --device "Pixel 7"         "http://localhost:8081$p" "shots/$s-before-mobile.png"
+            fi
+            shot --viewport-size "1280,800"                     "http://localhost:8082$p" "shots/$s-after-desktop.png"
+            shot --device "Pixel 7"                             "http://localhost:8082$p" "shots/$s-after-mobile.png"
+            shot --color-scheme dark --viewport-size "1280,800" "http://localhost:8082$p" "shots/$s-after-dark-desktop.png"
+            shot --color-scheme dark --device "Pixel 7"         "http://localhost:8082$p" "shots/$s-after-dark-mobile.png"
+          done
+          ls -l shots
+
+      - name: Keep a downloadable copy
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-pr-${{ github.event.number }}
+          path: shots/
+
+      - name: Save images to the 'screenshots' branch
+        id: save
+        run: |
+          dir="pr-${{ github.event.number }}/${{ github.event.pull_request.head.sha }}"
+          dir="${dir:0:50}"
+          git init -q store && cd store
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git fetch -q --depth 1 origin screenshots 2>/dev/null; then
+            git checkout -q -b screenshots FETCH_HEAD
+          else
+            git checkout -q --orphan screenshots
+          fi
+          mkdir -p "$dir" && cp ../shots/*.png "$dir/"
+          git add -A
+          git -c user.name="screenshot-bot" -c user.email="screenshot-bot@users.noreply.github.com" commit -qm "Screenshots for $dir"
+          git push -q origin screenshots
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Post before/after on the PR
+        uses: actions/github-script@v7
+        env:
+          DIR: ${{ steps.save.outputs.dir }}
+          PAGES: ${{ steps.pages.outputs.pages }}
+        with:
+          script: |
+            const fs = require('fs');
+            const base = `https://github.com/${context.repo.owner}/${context.repo.repo}/blob/screenshots/${process.env.DIR}`;
+            const img = (n, w) => fs.existsSync(`shots/${n}.png`)
+              ? `<img src="${base}/${n}.png?raw=true" width="${w}">` : '_(new page)_';
+            const pages = (process.env.PAGES || '/').trim().split(/\s+/);
+            const marker = '<!-- before-after -->';
+            let body = `${marker}\n### 📸 Before / After\n`;
+            for (const p of pages) {
+              const s = p === '/' ? 'home' : p.slice(1).replace(/\//g, '-');
+              body += `\n**Page \`${p}\`**\n\n| | Before (\`main\`) | After (this PR) |\n|---|---|---|\n` +
+                `| Desktop | ${img(s + '-before-desktop', 400)} | ${img(s + '-after-desktop', 400)} |\n` +
+                `| Mobile | ${img(s + '-before-mobile', 200)} | ${img(s + '-after-mobile', 200)} |\n` +
+                `| Dark mode (desktop) | | ${img(s + '-after-dark-desktop', 400)} |\n` +
+                `| Dark mode (mobile) | | ${img(s + '-after-dark-mobile', 200)} |\n`;
+            }
+            body += `\nCommit \`${context.payload.pull_request.head.sha.slice(0, 7)}\` · refreshed on every push · ` +
+              `[download originals](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
+            const old = comments.find(c => c.body && c.body.includes(marker));
+            if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+
+  mockup-guard:
+    name: Mockup guard
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail while the PR is still only a mockup
+        run: |
+          if ls site/mockups/*.html >/dev/null 2>&1; then
+            echo "::error::Still a mockup (site/mockups/). Approve the design and comment '@claude build it' before merging."
+            exit 1
+          fi
+          echo "No mockups left: OK to merge."
+
+  cleanup:
+    name: Remove preview
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ${{ fromJSON(inputs.deploy_runner) }}
+    steps:
+      - run: |
+          app="${APP_NAME,,}"
+          docker compose -p "$app-pr-${{ github.event.number }}" down --remove-orphans || true
+          docker image prune -af --filter "until=1h" >/dev/null || true
+          echo "Removed preview pr-${{ github.event.number }}" >> "$GITHUB_STEP_SUMMARY"
