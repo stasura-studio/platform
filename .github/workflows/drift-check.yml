@@ -22,7 +22,7 @@ jobs:
       READ_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compare and report
         run: |
