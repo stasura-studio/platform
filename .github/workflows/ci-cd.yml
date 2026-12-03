@@ -1,19 +1,24 @@
 name: CI/CD (reusable)
 
 # Called from an app repo (see templates/callers/ci-cd.yml).
-# PR opened/updated  -> test, build, deploy preview (pr-<N>.<app>.<base domain>) + before/after screenshots
+# PR opened/updated  -> test, build, deploy preview (pr-<N>.<app>.<base domain>)
+#                       + before/after phone screenshots, light + dark, of the pages that look different
 # PR closed/merged   -> remove that preview
 # push to main       -> deploy staging (staging.<app>.<base domain>)
 # release published  -> deploy production (<app>.<base domain>)
+#
+# Contract with the app: a Dockerfile that listens on 8080 and answers GET /health with 200;
+# deploy/compose.yml for the server; optional APP_ENV=demo mode (fake data) used for smoke tests and screenshots.
+# The app passes its settings through repository variables (the caller file is the same in every app).
 on:
   workflow_call:
     inputs:
       base_domain:
-        description: Base domain for previews (the caller passes its repository variable BASE_DOMAIN)
+        description: Base domain for previews (repository variable BASE_DOMAIN)
         type: string
         required: true
       deploy_runner:
-        description: Runner labels for deploy jobs as a JSON array (the caller passes its repository variable DEPLOY_RUNNER)
+        description: Runner labels for deploy jobs as a JSON array (repository variable DEPLOY_RUNNER)
         type: string
         required: true
       app_name:
@@ -21,9 +26,25 @@ on:
         type: string
         default: ""
       lint_command:
-        description: Shell command that lints the code; empty skips the step
+        description: Shell command that lints the code (repository variable LINT_COMMAND). Empty means HTML lint when a site/ folder exists, else nothing
         type: string
-        default: npx --yes htmlhint "site/**/*.html"
+        default: ""
+      public_url:
+        description: Production's public address (repository variable PUBLIC_URL)
+        type: string
+        default: ""
+      production_env:
+        description: Extra production settings, one KEY=value per line (repository variable PRODUCTION_ENV)
+        type: string
+        default: ""
+      platform_ref:
+        description: Version of the platform repo that supplies the screenshot script
+        type: string
+        default: v1
+    secrets:
+      PRODUCTION_SECRETS:
+        description: Extra production secrets, one KEY=value per line
+        required: false
 
 env:
   BASE_DOMAIN: ${{ inputs.base_domain }}
@@ -34,12 +55,15 @@ jobs:
     name: Lint, build & test
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
+    concurrency:   # a newer push to the same PR stops the older run; main and releases never cancel
+      group: build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.run_id }}
+      cancel-in-progress: true
     outputs:
       image: ${{ steps.meta.outputs.image }}
       slot: ${{ steps.meta.outputs.slot }}
       host: ${{ steps.meta.outputs.host }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check settings
         run: |
@@ -66,11 +90,29 @@ jobs:
             echo "version=${version:-$slot-$short}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Set up Python
+        if: hashFiles('requirements-dev.txt') != ''
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Python tests
+        if: hashFiles('requirements-dev.txt') != ''
+        run: |
+          python -m pip install -q -r requirements-dev.txt
+          python -m pytest -q
+
       - name: Lint
-        if: inputs.lint_command != ''
         env:
           LINT_COMMAND: ${{ inputs.lint_command }}
-        run: bash -c "$LINT_COMMAND"
+        run: |
+          if [ -n "$LINT_COMMAND" ]; then
+            bash -c "$LINT_COMMAND"
+          elif [ -d site ]; then
+            npx --yes htmlhint "site/**/*.html"
+          else
+            echo "No lint command and no site/ folder: nothing to lint."
+          fi
 
       - name: Build image
         run: |
@@ -81,7 +123,7 @@ jobs:
 
       - name: Smoke test
         run: |
-          docker run -d --name smoke -p 8080:8080 "${{ steps.meta.outputs.image }}"
+          docker run -d --name smoke -e APP_ENV=demo -p 8080:8080 "${{ steps.meta.outputs.image }}"
           for i in $(seq 1 20); do
             curl -fsS http://localhost:8080/health && curl -fsS http://localhost:8080/ >/dev/null && exit 0
             sleep 1
@@ -105,14 +147,32 @@ jobs:
       HOST: ${{ needs.build.outputs.host }}
       SLOT: ${{ needs.build.outputs.slot }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: deploy
 
       - name: Start containers
+        env:
+          PUBLIC_URL_INPUT: ${{ inputs.public_url }}
+          PRODUCTION_ENV: ${{ inputs.production_env }}
+          PRODUCTION_SECRETS: ${{ secrets.PRODUCTION_SECRETS }}
         run: |
           app="${APP_NAME,,}"
           export ROUTER="$app-$SLOT"
+          case "$SLOT" in production) export APP_ENV=production ;; staging) export APP_ENV=staging ;; *) export APP_ENV=preview ;; esac
+          # Production only: its public address and any extra settings and secrets (one KEY=value per line).
+          # They come from the repository variables PUBLIC_URL and PRODUCTION_ENV and the secret PRODUCTION_SECRETS,
+          # so previews and staging never see them (the app should then log emails instead of sending them).
+          if [ "$APP_ENV" = production ]; then
+            if [ -n "$PUBLIC_URL_INPUT" ]; then export PUBLIC_URL="$PUBLIC_URL_INPUT"; fi
+            all_env="$PRODUCTION_ENV"$'\n'"$PRODUCTION_SECRETS"
+            while IFS= read -r line; do
+              case "$line" in ''|'#'*) ;; *=*) export "$line" ;; esac
+            done <<< "$all_env"
+          fi
+          unset PRODUCTION_SECRETS PRODUCTION_ENV all_env
+          # Previews always start from fresh demo data
+          if [ "$APP_ENV" = preview ]; then docker compose -f deploy/compose.yml -p "$ROUTER" down -v --remove-orphans >/dev/null 2>&1 || true; fi
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker compose -f deploy/compose.yml -p "$ROUTER" pull
           docker compose -f deploy/compose.yml -p "$ROUTER" up -d --remove-orphans
@@ -128,40 +188,73 @@ jobs:
 
       - name: Post preview link on the PR
         if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const marker = '<!-- preview-url -->';
-            const body = `${marker}\n🔍 **Preview:** http://${process.env.HOST}\n\n` +
-              `Commit \`${context.payload.pull_request.head.sha.slice(0, 7)}\` · updates on every push · removed when the PR is closed. ` +
+            const base = `http://${process.env.HOST}`;
+            // Full links to every page this PR adds or changes (mockups live at /mockups/<name>, not /site/mockups/<name>.html)
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: context.issue.number, per_page: 100 });
+            const pageLinks = files
+              .filter(f => f.status !== 'removed' && /^site\/.*\.html$/.test(f.filename) && f.filename !== 'site/index.html')
+              .map(f => `${base}/${f.filename.replace(/^site\//, '').replace(/\.html$/, '')}`);
+            let body = `${marker}\n🔍 **Preview ready for the latest push** (commit \`${context.payload.pull_request.head.sha.slice(0, 7)}\`): ${base}/\n`;
+            if (pageLinks.length) body += `\n**Changed pages (open these):**\n${pageLinks.map(l => `- ${l}`).join('\n')}\n`;
+            // A mockup PR says loudly what it is and what to do next (merging it builds nothing).
+            if (files.some(f => f.status !== 'removed' && f.filename.startsWith('site/mockups/'))) {
+              body += `\n> 🎨 **This PR is only a MOCKUP. Merging it does NOT build the feature.**\n>\n` +
+                `> 1. Open the links above and look at the mockup (light and dark).\n` +
+                `> 2. Want changes? Comment \`@claude <what to change>\`.\n` +
+                `> 3. Happy with it? Comment \`@claude build it\`. Wait for the new "Preview ready" comment, check the real screens, then merge.\n>\n` +
+                `> The red **Mockup guard** check means "not built yet". It turns green when the mockup is replaced by the real feature.\n`;
+            }
+            body += `\nA new comment like this appears after every push · removed when the PR is closed. ` +
               `(Tailscale must be on to open it.)`;
             const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
-            const old = comments.find(c => c.body && c.body.includes(marker));
-            if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
-            else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            // A NEW comment at the bottom of the thread on every push (an edited old one sits far up, shows no
+            // notification and looks stale). The previous one is deleted so the thread stays short.
+            for (const c of comments.filter(c => c.body && c.body.includes(marker))) {
+              await github.rest.issues.deleteComment({ ...context.repo, comment_id: c.id });
+            }
+            await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
 
   screenshots:
     name: Before/after screenshots
     needs: build
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: shots-${{ github.event.number }}
+      cancel-in-progress: true
     permissions:
       contents: write
       packages: read
       pull-requests: write
     steps:
       - name: Get the code as it was before this PR (main)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: before
 
+      - name: Get the screenshot script from the platform repo
+        uses: actions/checkout@v7
+        with:
+          repository: stasura-studio/platform
+          ref: ${{ inputs.platform_ref }}
+          path: tools
+          sparse-checkout: scripts
+
       - name: Start "before" and "after" versions
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker run -d --name after -p 8082:8080 "${{ needs.build.outputs.image }}"
-          if docker build -q -t before ./before; then
-            docker run -d --name before -p 8081:8080 before
+          docker run -d --name after -e APP_ENV=demo -p 8082:8080 "${{ needs.build.outputs.image }}"
+          base7=$(echo "${{ github.event.pull_request.base.sha }}" | cut -c1-7)
+          repo=$(echo "${{ github.repository }}" | tr 'A-Z' 'a-z')
+          # Main's staging build is already pushed for every merge: pull it instead of building main again.
+          if docker pull -q "ghcr.io/$repo:staging-$base7" >/dev/null 2>&1; then docker tag "ghcr.io/$repo:staging-$base7" before; else docker build -q -t before ./before || docker rmi before >/dev/null 2>&1; fi
+          if docker image inspect before >/dev/null 2>&1; then
+            docker run -d --name before -e APP_ENV=demo -p 8081:8080 before   # same fake demo family as "after"
           else
             echo "No 'before' version could be built (first PR?)"
           fi
@@ -173,43 +266,67 @@ jobs:
         id: pages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
-          # Always the home page, plus every page this PR adds or changes (max 4 in total)
+          # 1) The PR says which screens it changed: a line "Screens: /settings, /about" in its description. Only those are photographed.
+          # 2) No such line, and the PR only touches files listed in screenshot-map.txt (plus tests and docs): only the pages those files draw.
+          # 3) Otherwise (shared CSS, JS or server code): home + the pages in screenshot-pages.txt.
+          # A design page (site/design*.html) is never photographed on its own; list it in "Screens:" when a PR should show it.
+          # Only the pages that look different are posted (max 12 photographed).
+          all=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files?per_page=100" --jq '.[] | .filename')
           files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files?per_page=100" \
-                  --jq '.[] | select(.status != "removed") | .filename' | grep -E '^site/.*\.html$' || true)
-          pages="/"
-          for f in $files; do p="${f#site/}"; p="/${p%.html}"; [ "$p" = "/index" ] || pages="$pages $p"; done
-          pages=$(printf '%s\n' $pages | awk '!seen[$0]++' | head -4 | tr '\n' ' ')
+                  --jq '.[] | select(.status != "removed") | .filename' | grep -E '^site/.*\.html$' | grep -vE '^site/(design[^/]*|index)\.html$' || true)
+          declared=$(printf '%s' "$PR_BODY" | tr -d '\r' | grep -m1 -E '^Screens:' | sed -E 's/^Screens:[[:space:]]*//' | tr ',`' '  ' | tr -s ' ' '\n' | grep -E '^/' | tr '\n' ' ' || true)
+          raw() { gh api "repos/${{ github.repository }}/contents/$1?ref=${{ github.event.pull_request.head.sha }}" -H "Accept: application/vnd.github.raw" 2>/dev/null || true; }
+          map=$(raw screenshot-map.txt | grep -v '^#' || true)
+          only_small=yes; scoped=yes; mapped=""
+          for f in $all; do
+            case "$f" in site/mockups/*.html|tests/*|*.md|.github/*|screenshot-map.txt|screenshot-pages.txt) continue ;; esac
+            only_small=no
+            case "$f" in
+              site/design*.html) ;;
+              *) m=$(echo "$map" | awk -v f="$f" '$1 == f { print $2 }'); if [ -n "$m" ]; then mapped="$mapped $m"; else scoped=no; fi ;;
+            esac
+          done
+          pages="/"; extra=""
+          [ "$only_small" = yes ] && [ -n "$(echo "$files" | grep '^site/mockups/' || true)" ] && pages=""
+          if [ -n "$declared" ]; then
+            pages=""; extra="$declared"
+          elif [ "$only_small" = no ] && [ "$scoped" = yes ] && [ -n "$mapped" ]; then
+            pages=""; extra="$mapped"
+          elif [ "$only_small" = no ]; then
+            extra=$(raw screenshot-pages.txt | grep -v '^#' | tr '\n' ' ')
+          fi
+          # Pages this PR adds or changes come first, so the 12-page limit never drops them
+          for f in $files; do p="${f#site/}"; p="/${p%.html}"; pages="$pages $p"; done
+          pages="$pages $extra"
+          pages=$(printf '%s\n' $pages | awk '!seen[$0]++' | head -12 | tr '\n' ' ')
           echo "pages=$pages" >> "$GITHUB_OUTPUT"
           echo "Pages: $pages"
 
-      - name: Take screenshots (desktop + mobile, light + dark)
+      - name: Remember the browser download between runs
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-webkit-${{ runner.os }}-v1
+
+      - name: Take screenshots (phone, light + dark; keep only pages that changed)
         env:
           PAGES: ${{ steps.pages.outputs.pages }}
         run: |
-          npx -y playwright@1 install --with-deps chromium >/dev/null
-          mkdir -p shots
-          shot() { npx -y playwright@1 screenshot -b chromium "$@" --wait-for-timeout 1500 --full-page; }
-          for p in $PAGES; do
-            s=$([ "$p" = "/" ] && echo home || echo "${p#/}" | tr '/' '-')
-            # "before" only if the page already existed on main
-            f="before/site${p}.html"; [ "$p" = "/" ] && f="before/site/index.html"
-            if [ -f "$f" ] && curl -fs localhost:8081/health >/dev/null; then
-              shot --viewport-size "1280,800" "http://localhost:8081$p" "shots/$s-before-desktop.png"
-              shot --device "Pixel 7"         "http://localhost:8081$p" "shots/$s-before-mobile.png"
-            fi
-            shot --viewport-size "1280,800"                     "http://localhost:8082$p" "shots/$s-after-desktop.png"
-            shot --device "Pixel 7"                             "http://localhost:8082$p" "shots/$s-after-mobile.png"
-            shot --color-scheme dark --viewport-size "1280,800" "http://localhost:8082$p" "shots/$s-after-dark-desktop.png"
-            shot --color-scheme dark --device "Pixel 7"         "http://localhost:8082$p" "shots/$s-after-dark-mobile.png"
-          done
+          # Playwright + Safari's engine (iPhone) + a small PNG library to compare before/after
+          npm install --no-save --prefix /tmp/shots-tools playwright@1 pngjs@7 sharp@0 >/dev/null
+          /tmp/shots-tools/node_modules/.bin/playwright install --with-deps webkit >/dev/null
+          NODE_PATH=/tmp/shots-tools/node_modules node tools/scripts/screenshots.js "$PAGES"
           ls -l shots
 
       - name: Keep a downloadable copy
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: screenshots-pr-${{ github.event.number }}
-          path: shots/
+          path: |
+            shots/
+            shots-full/
 
       - name: Save images to the 'screenshots' branch
         id: save
@@ -223,51 +340,71 @@ jobs:
           else
             git checkout -q --orphan screenshots
           fi
-          mkdir -p "$dir" && cp ../shots/*.png "$dir/"
+          mkdir -p "$dir"
+          cp ../shots/*.jpg "$dir/" 2>/dev/null || { echo "No visible changes: nothing to store"; echo "dir=$dir" >> "$GITHUB_OUTPUT"; exit 0; }
           git add -A
           git -c user.name="screenshot-bot" -c user.email="screenshot-bot@users.noreply.github.com" commit -qm "Screenshots for $dir"
           git push -q origin screenshots
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Post before/after on the PR
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           DIR: ${{ steps.save.outputs.dir }}
-          PAGES: ${{ steps.pages.outputs.pages }}
+          HOST: ${{ needs.build.outputs.host }}
         with:
           script: |
             const fs = require('fs');
             const base = `https://github.com/${context.repo.owner}/${context.repo.repo}/blob/screenshots/${process.env.DIR}`;
-            const img = (n, w) => fs.existsSync(`shots/${n}.png`)
-              ? `<img src="${base}/${n}.png?raw=true" width="${w}">` : '_(new page)_';
-            const pages = (process.env.PAGES || '/').trim().split(/\s+/);
+            const host = `http://${process.env.HOST}`;
+            const img = (n, w) => fs.existsSync(`shots/${n}.jpg`) ? `<img src="${base}/${n}.jpg?raw=true" width="${w}">` : '';
+            const pages = JSON.parse(fs.readFileSync('shots/changes.json', 'utf8'));
             const marker = '<!-- before-after -->';
-            let body = `${marker}\n### 📸 Before / After\n`;
-            for (const p of pages) {
-              const s = p === '/' ? 'home' : p.slice(1).replace(/\//g, '-');
-              body += `\n**Page \`${p}\`**\n\n| | Before (\`main\`) | After (this PR) |\n|---|---|---|\n` +
-                `| Desktop | ${img(s + '-before-desktop', 400)} | ${img(s + '-after-desktop', 400)} |\n` +
-                `| Mobile | ${img(s + '-before-mobile', 200)} | ${img(s + '-after-mobile', 200)} |\n` +
-                `| Dark mode (desktop) | | ${img(s + '-after-dark-desktop', 400)} |\n` +
-                `| Dark mode (mobile) | | ${img(s + '-after-dark-mobile', 200)} |\n`;
+            const MAX_SHOWN = 6;   // more than this and the comment gets slow: the rest are links only
+            let body = `${marker}\n### 📸 Before / After (phone) for commit \`${context.payload.pull_request.head.sha.slice(0, 7)}\`\n`;
+            const shown = pages.filter(p => p.status === 'changed' || p.status === 'new');
+            const gone = pages.filter(p => p.status === 'gone');
+            const same = pages.filter(p => p.status === 'same');
+            if (!shown.length) body += `\nNo visible changes on the photographed pages.\n`;
+            else body += `\n**Open on the preview (Tailscale on):**\n${shown.map(p => `- ${host}${p.page}`).join('\n')}\n`;
+            for (const p of shown.slice(0, MAX_SHOWN)) {
+              const L = p.themes.light, D = p.themes.dark;
+              if (p.status === 'new') {
+                const n = Math.max(L.parts || 0, D.parts || 0), total = Math.max(L.total || 0, D.total || 0);
+                body += `\n**Page \`${p.page}\`** · new page` + (total > n ? ` · first ${n} of ${total} screens, open the link above for the rest` : '') +
+                  `\n\n| Light | Dark |\n|---|---|\n`;
+                for (let i = 0; i < n; i++) body += `| ${img(`${p.slug}-after-light-${i}`, 260)} | ${img(`${p.slug}-after-dark-${i}`, 260)} |\n`;
+              } else {
+                const t = L.status === 'changed' ? L : D;
+                body += `\n**Page \`${p.page}\`** · the part that changed (${t.from}–${t.to} px from the top)` + (t.cut ? ' · cut short, open the link above for the rest' : '') +
+                  `\n\n| | Before (\`main\`) | After (this PR) |\n|---|---|---|\n` +
+                  `| Light | ${img(p.slug + '-before-light', 260) || '–'} | ${img(p.slug + '-after-light', 260) || 'no change'} |\n` +
+                  `| Dark | ${img(p.slug + '-before-dark', 260) || '–'} | ${img(p.slug + '-after-dark', 260) || 'no change'} |\n`;
+              }
             }
-            body += `\nCommit \`${context.payload.pull_request.head.sha.slice(0, 7)}\` · refreshed on every push · ` +
-              `[download originals](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+            if (shown.length > MAX_SHOWN) body += `\nMore changed pages (no images, open the links above): ${shown.slice(MAX_SHOWN).map(p => '`' + p.page + '`').join(', ')}\n`;
+            if (gone.length) body += `\n⚠️ Didn't open on this PR: ${gone.map(p => '`' + p.page + '`').join(', ')}\n`;
+            if (same.length) body += `\nNo visible change: ${same.map(p => '`' + p.page + '`').join(', ')}\n`;
+            body += `\nNew comment after every push · ` +
+              `[full-size originals](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
             const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
-            const old = comments.find(c => c.body && c.body.includes(marker));
-            if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
-            else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            // A NEW comment at the bottom of the thread on every push (an edited old one sits far up, shows no
+            // notification and looks stale). The previous one is deleted so the thread stays short.
+            for (const c of comments.filter(c => c.body && c.body.includes(marker))) {
+              await github.rest.issues.deleteComment({ ...context.repo, comment_id: c.id });
+            }
+            await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
 
   mockup-guard:
     name: Mockup guard
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fail while the PR is still only a mockup
         run: |
           if ls site/mockups/*.html >/dev/null 2>&1; then
-            echo "::error::Still a mockup (site/mockups/). Approve the design and comment '@claude build it' before merging."
+            echo "::error::This PR is still only a MOCKUP, so merging it builds nothing. Comment '@claude build it' on the PR and merge after the real feature is built."
             exit 1
           fi
           echo "No mockups left: OK to merge."
@@ -279,6 +416,6 @@ jobs:
     steps:
       - run: |
           app="${APP_NAME,,}"
-          docker compose -p "$app-pr-${{ github.event.number }}" down --remove-orphans || true
+          docker compose -p "$app-pr-${{ github.event.number }}" down -v --remove-orphans || true   # -v: delete its demo data too
           docker image prune -af --filter "until=1h" >/dev/null || true
           echo "Removed preview pr-${{ github.event.number }}" >> "$GITHUB_STEP_SUMMARY"

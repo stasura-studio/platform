@@ -12,4 +12,4 @@ permissions:
 
 jobs:
   guard:
-    uses: stasura-studio/platform/.github/workflows/guard-main.yml@main
+    uses: stasura-studio/platform/.github/workflows/guard-main.yml@v1

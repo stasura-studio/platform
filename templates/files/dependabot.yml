@@ -1,0 +1,14 @@
+# Copy to .github/dependabot.yml in an app repo. One grouped update PR per week for each kind of
+# dependency, so updates stay small and CI tests them before the owner merges.
+# Add a block for the app's own language (for example "pip" or "npm") next to github-actions.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 1
+    groups:
+      github-actions:
+        patterns: ["*"]

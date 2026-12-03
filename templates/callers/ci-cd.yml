@@ -17,7 +17,11 @@ permissions:
 
 jobs:
   ci-cd:
-    uses: stasura-studio/platform/.github/workflows/ci-cd.yml@main
+    uses: stasura-studio/platform/.github/workflows/ci-cd.yml@v1
     with:
       base_domain: ${{ vars.BASE_DOMAIN }}
       deploy_runner: ${{ vars.DEPLOY_RUNNER }}
+      lint_command: ${{ vars.LINT_COMMAND }}
+      public_url: ${{ vars.PUBLIC_URL }}
+      production_env: ${{ vars.PRODUCTION_ENV }}
+    secrets: inherit

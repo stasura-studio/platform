@@ -14,5 +14,5 @@ permissions:
 
 jobs:
   review:
-    uses: stasura-studio/platform/.github/workflows/claude-review.yml@main
+    uses: stasura-studio/platform/.github/workflows/claude-review.yml@v1
     secrets: inherit
