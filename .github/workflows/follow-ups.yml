@@ -1,0 +1,53 @@
+name: Review follow-ups (reusable)
+
+# Called from an app repo (see templates/callers/follow-ups.yml).
+# When a PR is merged, the reviewer's "For the follow-up ticket" items are added to the open
+# follow-up ticket (label: follow-up). If none is open (a cleanup round just closed it), a new one is started.
+on:
+  workflow_call:
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  collect:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest   # tiny job on GitHub's machine, not your server
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: pr, per_page: 100 });
+            const review = comments.find(c => c.body && c.body.includes('<!-- claude-review -->'));
+            if (!review) { core.info('No review comment on this PR.'); return; }
+            // Lines under "**For the follow-up ticket**" until the next bold heading or the footer
+            const lines = review.body.split('\n');
+            // Accept small wording drift: "**For the follow-up ticket**", "**For the follow-up ticket:**", "### For the follow-up ticket"...
+            const start = lines.findIndex(l => /^\W*for the follow-up ticket\W*$/i.test(l.trim()));
+            if (start < 0) { core.info('No follow-up items.'); return; }
+            const items = [];
+            for (const l of lines.slice(start + 1)) {
+              if (l.startsWith('**') || l.startsWith('#') || l.startsWith('<sub>')) break;
+              if (l.trim().startsWith('- ')) items.push(`- [ ] ${l.trim().slice(2)} (PR #${pr})`);
+            }
+            if (!items.length) { core.info('Follow-up section is empty.'); return; }
+
+            // A cleanup PR closes the current ticket ("Closes #N"); never add to that one, start a new one instead.
+            const closing = new Set([...(context.payload.pull_request.body || '').matchAll(/(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?) #(\d+)/gi)].map(m => Number(m[1])));
+            const open = (await github.rest.issues.listForRepo({ ...context.repo, labels: 'follow-up', state: 'open', per_page: 10 }))
+                           .data.filter(i => !i.pull_request && !closing.has(i.number));
+            if (open.length) {
+              const issue = open[0];
+              if (issue.body && issue.body.includes(`(PR #${pr})`)) { core.info('Already added.'); return; }
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, body: `${(issue.body || '').trim()}\n${items.join('\n')}` });
+              core.info(`Added ${items.length} item(s) to #${issue.number}.`);
+            } else {
+              const intro = 'The code reviewer\'s small, non-urgent notes collect here instead of blocking PRs. ' +
+                            'One cleanup PR takes them all when the list reaches ~5 items or once a month; that PR closes this ticket, ' +
+                            'and the next merged PR with follow-ups starts a new one.';
+              const created = await github.rest.issues.create({ ...context.repo, title: 'Review follow-ups', labels: ['follow-up'],
+                                                                body: `${intro}\n\n${items.join('\n')}` });
+              core.info(`Started #${created.data.number}.`);
+            }

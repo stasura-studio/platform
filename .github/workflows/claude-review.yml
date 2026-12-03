@@ -23,7 +23,7 @@ jobs:
       issues: write
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -44,7 +44,7 @@ jobs:
             Check, in this order of importance:
             1. Bugs: anything that breaks the page, the build, the /health check, port 8080, or the deploy pipeline.
             2. Security: secrets in code, unsafe scripts, risky workflow changes.
-            3. Design: uses tokens and ss-/t- classes (no hard-coded colours/sizes), works in light AND dark, looks fine on mobile, readable contrast, accessible (labels, alt text, keyboard focus).
+            3. Design: uses the tokens and component classes that DESIGN.md names (no hard-coded colours/sizes), works in light AND dark, looks fine on mobile, readable contrast, accessible (labels, alt text, keyboard focus).
             4. Scope: does it do what the PR says, nothing unrelated? Is the PR description in the What/Check/Closes shape?
 
             The repo owner is NOT a developer. Write the review in plain, friendly words; explain WHY something matters in a few words. No jargon.
@@ -53,8 +53,13 @@ jobs:
             ### 🔍 Code review: <✅ Good to merge | ⚠️ Small fixes suggested | ❌ Don't merge yet>
             <one sentence: what this PR does and your overall opinion>
 
-            **To fix** (omit this section if nothing; most important first, max 5):
+            **Fix before merging** (omit if nothing; ONLY things that can lose or corrupt data, show a wrong amount of money, open a security hole, crash, or break a page; max 5):
             - `file:line`: <problem> → <fix>
+
+            **For the follow-up ticket** (omit if nothing; small tidy-ups, speed, nice-to-haves, "split next time"; max 5; one line each, no sub-bullets):
+            - `file:line`: <problem> → <fix>
+
+            Verdict: ✅ when there is nothing under "Fix before merging" (follow-up items alone never block a merge).
 
             **Design check:** <one line: tokens / dark mode / mobile, ✅ or what's off>
 
@@ -65,13 +70,13 @@ jobs:
 
       - name: Post the review on the PR
         if: always()
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
             if (!fs.existsSync('review.md')) { core.warning('Reviewer produced no review'); return; }
             const marker = '<!-- claude-review -->';
-            const body = `${marker}\n${fs.readFileSync('review.md', 'utf8').trim()}\n\n<sub>Reviewed commit \`${context.payload.pull_request.head.sha.slice(0, 7)}\` · updates on every push · reply \`@claude fix what the review found\` to have it fixed</sub>`;
+            const body = `${marker}\n${fs.readFileSync('review.md', 'utf8').trim()}\n\n<sub>Reviewed commit \`${context.payload.pull_request.head.sha.slice(0, 7)}\` · updates on every push · reply \`@claude fix what the review found\` to fix the first list · follow-up items go to the follow-up ticket when the PR is merged</sub>`;
             const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number, per_page: 100 });
             const old = comments.find(c => c.body && c.body.includes(marker));
             if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });

@@ -9,6 +9,7 @@ Shared workflows for every app in the stasura-studio organization. This repo is 
 | `.github/workflows/ci-cd.yml` | Reusable: test, build, preview, screenshots, staging, production |
 | `.github/workflows/claude.yml` | Reusable: `@claude` issues and comments start the AI developer |
 | `.github/workflows/claude-review.yml` | Reusable: one short review comment per PR |
+| `.github/workflows/follow-ups.yml` | Reusable: on merge, the reviewer's small notes go to one follow-up ticket |
 | `.github/workflows/cleanup.yml` | Reusable: weekly cleanup of screenshots and images |
 | `.github/workflows/guard-main.yml` | Opens an issue when a push to main is not a PR merge |
 | `.github/workflows/drift-check.yml` | Weekly: reports app repos whose caller workflows differ from the templates |
