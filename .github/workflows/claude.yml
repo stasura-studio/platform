@@ -1,7 +1,9 @@
 name: Claude AI developer (reusable)
 
 # Called from an app repo (see templates/callers/claude.yml).
-# An issue or comment that starts with @claude makes Claude change the code on a new branch and open the PR.
+# Start an issue (title or text) or a comment with @claude.
+# Claude makes the change on a new branch and OPENS THE PULL REQUEST itself.
+# The CI/CD pipeline then posts the preview link + before/after screenshots on the PR.
 on:
   workflow_call:
     secrets:
@@ -19,7 +21,7 @@ jobs:
       (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review' && startsWith(github.event.review.body, '@claude'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest   # GitHub's machine, not your server
     timeout-minutes: 30
     concurrency:
       group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
@@ -31,18 +33,60 @@ jobs:
       id-token: write
       actions: read
     env:
-      GH_TOKEN: ${{ secrets.CLAUDE_GH_TOKEN }}
+      GH_TOKEN: ${{ secrets.CLAUDE_GH_TOKEN }}   # lets Claude run `gh pr create`
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
+          # Check out with the owner's token, so the bot's pushes go out as the owner. With the default token they are
+          # attributed to github-actions[bot] and GitHub holds their CI runs until the owner clicks "Approve and run".
+          token: ${{ secrets.CLAUDE_GH_TOKEN }}
+      # GitHub keeps pasted screenshots behind a login, so the bot cannot open their links. Here, on GitHub's machine,
+      # we ask for the temporary signed links, download the images and give the bot plain files to look at.
+      - name: Save screenshots from the comment for Claude
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.CLAUDE_GH_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          ISSUE: ${{ github.event.issue.number }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set +e
+          mkdir -p .claude-images
+          echo ".claude-images/" >> .git/info/exclude
+          case "$EVENT" in
+            issue_comment) paths="repos/$REPO/issues/comments/$COMMENT_ID repos/$REPO/issues/$ISSUE" ;;
+            pull_request_review_comment) paths="repos/$REPO/pulls/comments/$COMMENT_ID repos/$REPO/pulls/$PR" ;;
+            pull_request_review) paths="repos/$REPO/pulls/$PR/reviews/$REVIEW_ID repos/$REPO/pulls/$PR" ;;
+            *) paths="repos/$REPO/issues/$ISSUE" ;;
+          esac
+          n=0
+          for p in $paths; do
+            gh api "$p" -H "Accept: application/vnd.github.full+json" --jq '.body_html // ""' > /tmp/body.html
+            for url in $(grep -o -E 'https://(private-user-images\.githubusercontent\.com|github\.com/user-attachments/assets)/[^" <]+' /tmp/body.html | sed 's/&amp;/\&/g' | sort -u | head -6); do
+              n=$((n+1)); f=".claude-images/image-$n"
+              curl -fsSL -o "$f" "$url" || { echo "could not download image $n"; rm -f "$f"; continue; }
+              case "$(file --mime-type -b "$f")" in
+                image/png) mv "$f" "$f.png" ;;
+                image/jpeg) mv "$f" "$f.jpg" ;;
+                image/gif) mv "$f" "$f.gif" ;;
+                image/webp) mv "$f" "$f.webp" ;;
+                *) echo "image $n is not a picture, skipped"; rm -f "$f" ;;
+              esac
+            done
+          done
+          echo "Saved images:"; ls -l .claude-images
       - uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Acts as the repo owner, so its pushes and PRs trigger the CI/CD pipeline
           github_token: ${{ secrets.CLAUDE_GH_TOKEN }}
           show_full_output: true
-          label_trigger: design
+          label_trigger: design   # adding the 'design' label starts the mockup flow
           claude_args: |
             --max-turns 30
             --allowedTools "Bash(gh pr create:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh pr edit:*),Bash(git rm:*)"
-            --append-system-prompt "When you were asked to change code on an issue: after pushing your branch, check with 'gh pr list --head <branch>' whether a pull request exists, and if not, open one with 'gh pr create --base main --head <branch> --title <short title> --body' with a SHORT body (under 80 words) in exactly this shape: '**What:** <one line or up to 3 one-line bullets>' then '**Check:** <1-2 steps on the preview>' then 'Closes #<issue number>'. Put the PR link at the top of your final comment. When working on an existing pull request, just push to its branch. DESIGN-FIRST: if the issue has the 'design' label or asks for a mockup/design, follow the 'Design first' section of CLAUDE.md exactly (mockup page only, PR title starts with 'Mockup:', body says 'Part of #N' not 'Closes'). When asked on a 'Mockup:' PR to 'build it', build the real feature on the same branch, delete the mockup file, then run gh pr edit to drop 'Mockup: ' from the title and set the body to the What/Check shape ending with 'Closes #N'."
+            --append-system-prompt "When you were asked to change code on an issue: after pushing your branch, check with 'gh pr list --head <branch>' whether a pull request exists, and if not, open one with 'gh pr create --base main --head <branch> --title <short title> --body' with a SHORT body (under 80 words) in exactly this shape: '**What:** <one line or up to 3 one-line bullets>' then '**Check:** <1-2 steps on the preview>' then 'Closes #<issue number>'. Put the PR link at the top of your final comment. When working on an existing pull request, just push to its branch. DESIGN-FIRST: if the issue has the 'design' label or asks for a mockup/design, follow the 'Design first' section of CLAUDE.md exactly (mockup page only, PR title starts with 'Mockup:', body says 'Part of #N' not 'Closes'). When asked on a 'Mockup:' PR to 'build it', build the real feature on the same branch, delete the mockup file, then run gh pr edit to drop 'Mockup: ' from the title and set the body to the What/Check shape ending with 'Closes #N'. SCREENSHOTS: if the folder .claude-images/ has files, they are the screenshots the owner pasted into the triggering comment or issue. Open each one with the Read tool BEFORE doing anything else, and start your final comment with one line per image saying what you see (so the owner knows you could see it). If you cannot open one, say so plainly and why."

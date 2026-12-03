@@ -14,6 +14,6 @@ permissions:
 
 jobs:
   cleanup:
-    uses: stasura-studio/platform/.github/workflows/cleanup.yml@main
+    uses: stasura-studio/platform/.github/workflows/cleanup.yml@v1
     with:
       server_runner: ${{ vars.DEPLOY_RUNNER }}

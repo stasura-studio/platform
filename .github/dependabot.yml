@@ -1,0 +1,13 @@
+# One grouped PR per week that bumps the GitHub Actions used by the shared workflows,
+# so every app that calls them gets the newer versions once the PR is merged and v1 moves.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 1
+    groups:
+      github-actions:
+        patterns: ["*"]

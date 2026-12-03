@@ -12,4 +12,4 @@ permissions:
 
 jobs:
   follow-ups:
-    uses: stasura-studio/platform/.github/workflows/follow-ups.yml@main
+    uses: stasura-studio/platform/.github/workflows/follow-ups.yml@v1
